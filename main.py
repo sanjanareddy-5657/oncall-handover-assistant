@@ -55,8 +55,9 @@ class Incident(BaseModel):
 
 
 class HandoverRequest(BaseModel):
-    from_engineer: str
-    to_engineer: str
+    model_config = {"extra": "allow"}
+    from_engineer: str = "the previous engineer"
+    to_engineer: str = "the next engineer"
 
 
 class Feedback(BaseModel):
