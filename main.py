@@ -67,7 +67,18 @@ class Feedback(BaseModel):
 
 def recall_texts(query: str) -> list[str]:
     res = hs.recall(bank_id=BANK_ID, query=query)
-    return [r.text for r in res.results]
+    seen, out = set(), []
+    for r in res.results:
+        t = r.text.strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def is_feedback(text: str) -> bool:
+    t = text.lower()
+    return "feedback" in t or "prefer" in t
 
 
 @app.get("/health")
@@ -90,35 +101,55 @@ def log_incident(inc: Incident):
 @app.post("/handover")
 def handover(req: HandoverRequest):
     ensure_bank()
-    incidents = recall_texts(
-        "Which incidents are ongoing, unresolved, recurring, or high severity? "
-        "What actions are pending?"
-    )
-    prefs = recall_texts(
-        f"What feedback has {req.to_engineer} given about handover reports? "
-        f"What format or detail level does {req.to_engineer} prefer?"
-    )
+    incidents = [
+        t for t in recall_texts(
+            "Which incidents are ongoing, unresolved, recurring, or high severity? "
+            "What actions are pending?"
+        )
+        if not is_feedback(t)
+    ][:15]
+    prefs = [
+        t for t in recall_texts(
+            f"What feedback has {req.to_engineer} given about handover reports? "
+            f"What format or detail level does {req.to_engineer} prefer?"
+        )
+        if is_feedback(t)
+    ][:5]
     if not incidents:
         raise HTTPException(404, "No incidents in memory yet. Log some first.")
+
+    if prefs:
+        style = (
+            "STRICTLY FOLLOW these preferences from the receiving engineer:\n"
+            + "\n".join("- " + t for t in prefs)
+            + "\nKeep the report under 150 words, plain bullet points, no tables, "
+            "no timelines. Put PENDING ACTIONS first."
+        )
+    else:
+        style = (
+            "No preferences known yet. Use a standard detailed format: "
+            "Summary, then each ongoing incident with its timeline and status, "
+            "then resolved incidents, then pending actions. About 250 words, no tables."
+        )
 
     prompt = f"""You are an on-call handover assistant.
 Write a shift handover report from {req.from_engineer} to {req.to_engineer}.
 
-INCIDENT MEMORY:
+INCIDENT MEMORY (use only this):
 {chr(10).join('- ' + t for t in incidents)}
 
-WHAT {req.to_engineer.upper()} HAS TOLD US ABOUT PAST REPORTS (feedback memory):
-{chr(10).join('- ' + t for t in prefs) if prefs else '- nothing yet, use a clear default format'}
+STYLE INSTRUCTIONS:
+{style}
 
 Rules:
-- Follow the feedback memory strictly (format, detail level, ordering).
-- Flag recurring issues and anything risky first.
-- List pending actions clearly.
+- Flag recurring issues (same problem seen more than once) clearly.
 - Do not invent facts that are not in the incident memory.
-- If you applied a preference from feedback, add a last line: 'Adapted using your feedback: ...'
+- If you applied a preference, end with one line: 'Adapted using your feedback: <what you changed>'
 """
     out = llm.chat.completions.create(
-        model=MODEL, messages=[{"role": "user", "content": prompt}]
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=1500,
     )
     return {
         "report": out.choices[0].message.content,
